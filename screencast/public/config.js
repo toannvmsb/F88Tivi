@@ -1,10 +1,9 @@
 // Cấu hình dùng chung cho trang gửi/nhận.
 // - Chạy LAN (npm start): để WS_URL trống, trang sẽ kết nối tới chính máy chủ đã mở nó.
-// - Khi đưa trang lên Netlify: điền địa chỉ server signaling trên Render, ví dụ
-//   WS_URL: 'wss://screencast-signal.onrender.com/ws'
+// - Khi đưa trang lên Netlify: điền địa chỉ server signaling trên Cloudflare Workers (thư mục ../worker).
 window.SC_CONFIG = {
-  WS_URL: 'wss://screencast-signal.onrender.com/ws',
-  // STUN mặc định. Thông tin TURN (nếu có) nên đặt ở biến ICE_SERVERS_JSON trên server, không ghi vào file này.
+  WS_URL: 'wss://f88tivi-signal.echtoan.workers.dev/ws',
+  // STUN mặc định. Thông tin TURN đặt ở secret trên server, không ghi vào file này.
   ICE_SERVERS: [{ urls: 'stun:stun.l.google.com:19302' }],
 };
 
@@ -35,7 +34,15 @@ window.scDiagText = function (pc) {
   return '[host ' + d.host + ' · srflx ' + d.srflx + ' · relay ' + d.relay + (d.relay === 0 && d.errors.length ? ' · lỗi: ' + d.errors.join(', ') : '') + ']';
 };
 
-// Đánh thức server signaling (Render gói miễn phí tự ngủ khi không dùng).
+// Nhịp ping để server biết kết nối còn sống (server Cloudflare tự trả {"type":"pong"}; hai trang bỏ qua tin này).
+window.scKeepAlive = function (ws) {
+  var timer = null;
+  var ping = function () { if (ws.readyState === 1) ws.send('{"type":"ping"}'); };
+  ws.addEventListener('open', function () { ping(); timer = setInterval(ping, 20000); });
+  ws.addEventListener('close', function () { clearInterval(timer); });
+};
+
+// Mở sẵn kết nối tới server signaling (và đánh thức nếu server là loại tự ngủ).
 window.scWake = function () {
   try {
     const u = new URL(window.scWsUrl());

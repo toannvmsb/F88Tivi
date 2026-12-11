@@ -7,3 +7,5 @@ screencast/tvapp/*.idsig
 winaudio/bin/
 winaudio/obj/
 winaudio/publish/
+.wrangler/
+.dev.vars

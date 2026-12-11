@@ -212,6 +212,7 @@ function onRoster(m) {
 
 function connect() {
   ws = new WebSocket(scWsUrl());
+  scKeepAlive(ws);
   ws.onopen = () => {
     retry = 0; roster = []; activeId = null; prevCount = 0; renderList();
     ws.send(JSON.stringify({ type: 'register', code: localStorage.getItem('sc_code') || undefined }));

@@ -1,5 +1,7 @@
 # Đưa ScreenCast lên mạng (Netlify + Render)
 
+> **Cập nhật 2026-12-11:** server signaling đã chuyển từ Render sang Cloudflare Workers. Các bước về Render bên dưới không còn dùng; deploy server bằng `cd screencast/worker && npm install && npx wrangler login && npx wrangler deploy` (cấu hình xem CLAUDE.md mục 2). Phần Netlify vẫn đúng.
+
 Kiến trúc: **Netlify** chứa trang web gửi/nhận, **Render** chạy server ghép cặp (WebSocket). Hình ảnh đi thẳng giữa máy gửi và TV (P2P); trong LAN không tốn băng thông cloud.
 
 ## Bước 1. Đẩy mã lên GitHub

@@ -231,6 +231,7 @@ async function start() {
   status('Đang vào phòng chiếu…');
 
   ws = new WebSocket(scWsUrl());
+  scKeepAlive(ws);
   ws.onopen = () => ws.send(JSON.stringify({ type: 'join', code, name }));
   ws.onclose = () => stopAll('Mất kết nối máy chủ.', 'err');
   ws.onmessage = async (ev) => {

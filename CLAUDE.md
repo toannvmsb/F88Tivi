@@ -1,6 +1,6 @@
 # F88Tivi — Ngữ cảnh dự án (đọc file này đầu tiên)
 
-> File này giúp Claude hiểu nhanh dự án sau khi cài lại máy. Cập nhật lần cuối: 2026-11-08.
+> File này giúp Claude hiểu nhanh dự án sau khi cài lại máy. Cập nhật lần cuối: 2026-12-11.
 > Người dùng gọi Claude là "em", tự xưng "anh". **Luôn trả lời bằng tiếng Việt.**
 > **Hỏi lại trước khi `git commit` / `git push`** (người dùng luôn duyệt từng lần đẩy). Không in thông tin bí mật (TURN, mật khẩu) ra chat.
 
@@ -16,38 +16,39 @@ Cách dùng: TV mở app F88Tivi, hiện **mã 6 số + QR**. Máy gửi mở tr
 ```
 [Máy gửi: trình duyệt]  ──WebRTC (video+audio, P2P trong LAN)──►  [TV: app F88Tivi (WebView)]
         │  WebSocket signaling (ghép cặp bằng mã 6 số)                    │
-        └───────────────►  Render: screencast-signal  ◄───────────────────┘
-        Trang web (HTML/JS tĩnh) host trên Netlify;  TURN của Metered cho trường hợp khác mạng
+        └──────────►  Cloudflare Workers: f88tivi-signal  ◄───────────────┘
+        Trang web (HTML/JS tĩnh) host trên Netlify;  TURN của Cloudflare cho trường hợp khác mạng
 ```
 | Thành phần | Nơi chạy | Địa chỉ |
 |---|---|---|
 | Trang web gửi/nhận | **Netlify** | https://f88tivi.netlify.app (`/sender.html`, `/receiver.html`) |
-| Server signaling (WebSocket) | **Render** (gói free, tự ngủ sau ~15 phút) | https://screencast-signal.onrender.com (`/healthz` trả `ok`) |
-| TURN | **Cloudflare Realtime TURN** (thay Metered; Metered chỉ là gói Trial 500 MB, đã hết hạn mức 2026-11) | server tự xin credential tạm thời qua biến Render `CF_TURN_KEY_ID` + `CF_TURN_API_TOKEN`; có thể thêm tài khoản dự phòng `CF_TURN_KEY_ID_2` + `CF_TURN_API_TOKEN_2` (chuyển sang khi tài khoản 1 lỗi 3 lần liên tiếp khi xin credential, rồi thử lại tài khoản 1 sau 5 phút); `ICE_SERVERS_JSON` (Metered) là dự phòng cuối. **Không** nằm trong repo |
+| Server signaling (WebSocket) | **Cloudflare Workers + Durable Object** (gói free, không ngủ), mã ở `screencast/worker/` | https://f88tivi-signal.echtoan.workers.dev (`/healthz` trả `ok`) |
+| TURN | **Cloudflare Realtime TURN** | Worker tự xin credential tạm thời bằng secret `CF_TURN_KEY_ID` + `CF_TURN_API_TOKEN`; dự phòng `CF_TURN_KEY_ID_2` + `CF_TURN_API_TOKEN_2` (chuyển sang khi tài khoản 1 lỗi 3 lần liên tiếp, thử lại sau 5 phút). **Không** nằm trong repo |
 | Repo | GitHub | https://github.com/toannvmsb/F88Tivi.git (nhánh `main`) |
 | TV thử nghiệm | Mi TV (Android 14), IP **192.168.0.199**, ADB cổng **5555** | gói app `vn.screencast.tv` |
 | Máy dev | Windows 11, IP LAN 192.168.0.196 | server LAN chạy cổng 8443 |
 
-Netlify tự deploy khi push `main` (đọc `netlify.toml`: base `screencast`, publish `public`). Render dùng `render.yaml` (Blueprint, `rootDir: screencast`).
+Netlify tự deploy khi push `main` (đọc `netlify.toml`: base `screencast`, publish `public`). Worker **không** tự deploy khi push: sửa `screencast/worker/` xong phải chạy `cd screencast/worker && npx wrangler deploy` (lần đầu trên máy mới: `npm install` và `npx wrangler login`).
 
-### Biến môi trường trên Render (đã đặt)
-- `CLOUD=1` — chế độ cloud (HTTP, Render lo HTTPS).
-- `ALLOWED_ORIGINS=https://f88tivi.netlify.app` — chỉ nhận WebSocket từ trang Netlify.
-- `ICE_SERVERS_JSON` — **mảng JSON** iceServers (STUN + TURN Metered). Phải là JSON thuần (dấu nháy kép), tên biến đúng chữ HOA. Server gửi danh sách này cho cả TV (lúc `registered`) và máy gửi (lúc `joined`) nên credential không lộ trong mã web. Credential TURN từng bị dán lên chat → nên tạo lại trên Metered rồi cập nhật biến này.
+### Cấu hình Worker
+- `ALLOWED_ORIGINS` đặt trong `worker/wrangler.jsonc` (`https://f88tivi.netlify.app`).
+- Secret đặt bằng `npx wrangler secret put <TÊN>`: `CF_TURN_KEY_ID`, `CF_TURN_API_TOKEN` (và `_2` nếu có), `ICE_SERVERS_JSON` (tùy chọn, dự phòng cuối).
+- Render (`render.yaml`, dịch vụ `screencast-signal`) **không còn dùng** từ 2026-12-11: cả workspace Render bị treo vì hoá đơn của một dự án khác.
 
 ## 3. Cấu trúc thư mục
 ```
 TrinhchieuTV/
 ├─ CLAUDE.md              ← file này
-├─ DEPLOY.md              hướng dẫn deploy Netlify + Render (bước 1–6)
-├─ netlify.toml, render.yaml, .gitignore
+├─ DEPLOY.md              hướng dẫn deploy cũ Netlify + Render (phần Render đã lỗi thời)
+├─ netlify.toml, render.yaml (không còn dùng), .gitignore
 └─ screencast/
+   ├─ worker/             server signaling chạy trên Cloudflare (bản đang dùng); giao thức phải khớp server.js
    ├─ server.js           server signaling + phục vụ web. 2 chế độ: LAN (HTTPS tự ký, cổng 8443) và cloud (CLOUD=1 / RENDER)
    ├─ package.json        phụ thuộc: ws, selfsigned, qrcode-generator (chạy `npm install`)
    ├─ assets/f88-logo.png logo F88 gốc (do người dùng cung cấp, 300x300, nền trong suốt)
    ├─ public/             web tĩnh (Netlify phục vụ thư mục này)
    │   ├─ index.html, sender.html, receiver.html, style.css
-   │   ├─ config.js       WS_URL (đang trỏ Render) + STUN mặc định; có scWsUrl()/scWake()
+   │   ├─ config.js       WS_URL (đang trỏ Cloudflare Worker) + STUN mặc định; có scWsUrl()/scWake()/scKeepAlive()
    │   ├─ vendor/qrcode.js
    │   └─ logo.png, logo-white.png, favicon.png   (sinh tự động từ assets/f88-logo.png)
    ├─ tvapp/              app Android TV (không dùng Gradle)
@@ -60,7 +61,7 @@ winaudio/               app Windows "F88Tivi Audio" (.NET 8 WinForms): bắt ti�
 ```
 
 ## 4. Giao thức signaling (server.js)
-JSON qua WebSocket `/ws`:
+JSON qua WebSocket `/ws` (hai bản server: `worker/src/` cho cloud, `server.js` cho LAN; sửa giao thức thì sửa cả hai). Trang web ping `{type:'ping'}` mỗi 20 giây, Worker trả `pong` và dọn kết nối im quá 150 giây:
 - TV → `{type:'register', code?}` ⇒ server `{type:'registered', code, iceServers}`; TV lưu mã trong `localStorage.sc_code`.
 - **Nhiều máy gửi trong một phòng** (tối đa 8, `MAX_SENDERS`), TV chọn 1 người chiếu mỗi lần:
   - Máy gửi → `{type:'join', code, name}` ⇒ `{type:'joined', id, name, iceServers}` hoặc `{type:'error', reason:'not_found'|'full'|'rate_limited'}`. Máy gửi chọn màn hình **trước** (cần thao tác người dùng), vào phòng chờ, chưa gửi hình.
@@ -77,7 +78,7 @@ JSON qua WebSocket `/ws`:
 - `getDisplayMedia` (cần HTTPS) + âm thanh; chọn kiểu nội dung: *Slide/tài liệu* (`contentHint=detail`, maintain-resolution) hoặc *Video* (`motion`, balanced).
 - Bitrate video tối đa 12 Mbps; **tự hạ 3 Mbps khi đi qua TURN** (`adaptBitrate`) và hiện "kết nối trực tiếp / qua máy chủ trung gian".
 - Ô **"Tắt tiếng trên máy này"** dùng `suppressLocalAudioPlayback` (Chrome/Edge): chỉ có tác dụng khi chia sẻ **Tab**; chia sẻ toàn màn hình thì trình duyệt không tắt được loa máy gửi. Chưa kiểm chứng trên trình duyệt thật.
-- Tự "đánh thức" Render (`scWake`) khi mở trang.
+- Gọi `/healthz` (`scWake`) khi mở trang.
 - **Giữ màn hình máy gửi không tắt** (Screen Wake Lock) khi đang ở phòng chiếu; trình duyệt chỉ giữ khi trang gửi đang hiển thị (chưa kiểm chứng trên Chrome/iPhone thật).
 - **Tự nối lại**: máy gửi thấy `disconnected`/`failed` thì ICE restart (gửi offer mới) trong tối đa 30 giây (`HEAL_MS`); TV nhận offer mới từ đúng người đang chiếu thì dùng lại kết nối cũ, giữ hình cuối và báo "Mất tín hiệu…", quá 40 giây (`LOST_MS`) mới về phòng chờ. Đã kiểm tra: hệ thống và Cloudflare TURN **không** tự ngắt khi màn hình đứng yên (thử 8 phút qua TURN vẫn kết nối). Lỗi TURN trong chuỗi chẩn đoán chỉ hiện khi `relay 0`.
 
@@ -119,12 +120,13 @@ Xanh đậm `#18745C` (chủ đạo), xanh rừng `#1C5658`, lime `#62E222`, và
 2. **App iPhone gửi** (ReplayKit *Broadcast Upload Extension*; Safari iOS **không** hỗ trợ `getDisplayMedia`). Cần tài khoản Apple Developer.
 3. ~~App Windows để máy gửi im lặng~~ — **đã làm** (`winaudio/`, 2026-11-09): đã đo trên máy dev là process loopback giữ nguyên tín hiệu khi tắt tiếng/hạ âm lượng về 0, nhưng **chưa thử cả chuỗi với TV thật**; chưa có chỉnh độ trễ âm/hình, chưa có trình cài đặt.
 4. Sửa nhỏ: mã trên TV đổi sau khi tắt hẳn app (localStorage WebView chưa kịp ghi) ⇒ lưu mã bền hơn (SharedPreferences qua cầu nối JS hoặc server nhớ theo thiết bị).
-5. **Thương mại hóa** (chưa bắt đầu): license theo TV, gói doanh nghiệp, chiếu khác mạng là tính năng trả phí, quản lý nhiều TV; chuyển Render sang gói Starter (không ngủ) và TURN trả phí/coturn; gỡ nhãn "Powered by Netlify" (gói miễn phí hiện ở góc TV).
+5. **Thương mại hóa** (chưa bắt đầu): license theo TV, gói doanh nghiệp, chiếu khác mạng là tính năng trả phí, quản lý nhiều TV; chuyển Workers sang gói trả phí khi vượt hạn mức free và TURN trả phí/coturn; gỡ nhãn "Powered by Netlify" (gói miễn phí hiện ở góc TV).
 
 ## 11. Lưu ý kỹ thuật & bẫy đã gặp
 - Chia sẻ màn hình chỉ chạy trên **HTTPS**; LAN dùng chứng chỉ tự ký (lần đầu trình duyệt cảnh báo → "Tiếp tục"). Dùng Netlify thì không còn cảnh báo.
-- Netlify **không** chạy được WebSocket ⇒ signaling bắt buộc ở Render.
-- Render free ngủ sau ~15 phút ⇒ lần đầu có thể chờ 30–60 giây.
+- Netlify **không** chạy được WebSocket ⇒ signaling phải ở nơi khác (Cloudflare Workers).
+- Workers gói free: 100.000 request/ngày, vượt thì lỗi đến 7 giờ sáng (00:00 UTC).
+- Chế độ LAN: `public/config.js` đang trỏ về Worker, muốn chạy hoàn toàn trong LAN phải để `WS_URL` trống.
 - `ICE_SERVERS_JSON` sai định dạng ⇒ server ghi log "không phải JSON hợp lệ, bỏ qua" và không gửi TURN ⇒ 4G báo "Không kết nối được tới TV".
 - DRM (Netflix…) sẽ đen màn hình khi chiếu.
 - Chia sẻ Toàn bộ màn hình trên Windows: tiếng lấy sau âm lượng loa ⇒ hạ loa về 0 thì TV mất tiếng (đã đo). Muốn tắt loa máy mà TV vẫn có tiếng: chia sẻ Tab, hoặc dùng app `winaudio/`.

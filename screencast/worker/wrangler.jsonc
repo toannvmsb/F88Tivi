@@ -1,0 +1,11 @@
+// Cấu hình Cloudflare Worker cho server signaling F88Tivi. Deploy: npx wrangler deploy
+{
+  "name": "f88tivi-signal",
+  "main": "src/index.js",
+  "compatibility_date": "2026-06-01",
+  "durable_objects": { "bindings": [{ "name": "HUB", "class_name": "Hub" }] },
+  // Gói free chỉ tạo được Durable Object dùng SQLite.
+  "migrations": [{ "tag": "v1", "new_sqlite_classes": ["Hub"] }],
+  "vars": { "ALLOWED_ORIGINS": "https://f88tivi.netlify.app" },
+  "observability": { "enabled": true }
+}
