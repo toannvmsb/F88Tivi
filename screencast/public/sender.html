@@ -100,11 +100,15 @@ async function iceRestart() {
     if (pc.restartIce) pc.restartIce();
     const offer = await pc.createOffer({ iceRestart: true });
     await pc.setLocalDescription(offer);
-    ws.send(JSON.stringify({ type: 'signal', data: { sdp: pc.localDescription } }));
+    ws.send(JSON.stringify({ type: 'signal', data: { sdp: pc.localDescription, restart: true } }));
   } catch (e) {}
 }
 function onPeerTrouble() {
   if (!pc) return;
+  if (!ws || ws.readyState !== 1) {    // đang mất cả máy chủ: chưa bỏ cuộc, chờ vào lại phòng (tối đa REJOIN_MS)
+    healDeadline = 0; clearTimeout(healTimer); healTimer = setTimeout(onPeerTrouble, 3000);
+    return;
+  }
   if (!pc._everConnected) {            // chưa từng nối được: không phải chập chờn mà là mạng chặn
     const diag = scDiagText(pc); clearHeal();
     backToWaiting('Không kết nối được tới TV (mạng chặn kết nối trực tiếp, cần TURN server). Đang chờ TV chọn lại… ' + diag);
@@ -184,7 +188,16 @@ function closeBridge() {
   try { b.track.stop(); b.ws.onclose = null; b.ws.close(); b.ctx.close(); } catch {}
 }
 
-function stopAll(msg, cls) {
+// ---- Vào phòng, và tự vào lại khi rớt kết nối máy chủ (hình vẫn truyền thẳng sang TV trong lúc đó) ----
+const REJOIN_MS = 5 * 60 * 1000;
+let room = null;           // { code, name, mode, key, id, deadline }
+let rejoinTimer = null;
+
+function stopAll(msg, cls, leave) {
+  clearTimeout(rejoinTimer);
+  // leave: 'left' = chủ động thoát (TV đổi mã ngay); 'ended' = hết chia sẻ (TV giữ mã thêm một lúc).
+  if (leave && ws && ws.readyState === 1) ws.send(JSON.stringify({ type: 'leave', keep: leave === 'ended' }));
+  room = null;
   clearHeal();
   closeBridge();
   if (pc) { pc.close(); pc = null; }
@@ -223,26 +236,50 @@ async function start() {
   }
   const vt = stream.getVideoTracks()[0];
   try { vt.contentHint = mode; } catch {}
-  vt.onended = () => stopAll('Bạn đã dừng chia sẻ.');
+  vt.onended = () => stopAll('Bạn đã dừng chia sẻ.', '', 'ended');
   localStorage.setItem('sc_send_code', code);
   const name = $('name').value.trim();
   try { localStorage.setItem('sc_send_name', name); } catch {}
   setRunning(true);
   status('Đang vào phòng chiếu…');
 
+  room = { code, name, mode, key: Math.random().toString(36).slice(2) + Date.now().toString(36), id: null, deadline: 0 };
+  connectRoom();
+}
+
+function lostServer() {
+  if (!room) return;
+  if (ws) { ws.onclose = ws.onmessage = null; try { ws.close(); } catch {} ws = null; }
+  if (!room.id) return stopAll('Mất kết nối máy chủ.', 'err');       // chưa vào được phòng lần nào
+  if (!room.deadline) room.deadline = Date.now() + REJOIN_MS;
+  if (Date.now() > room.deadline) return stopAll('Không vào lại được phòng chiếu. Hãy kiểm tra mã trên TV và bấm chiếu lại.', 'err');
+  status('⚠ Mất kết nối máy chủ, đang tự vào lại phòng…', 'err');
+  clearTimeout(rejoinTimer);
+  rejoinTimer = setTimeout(connectRoom, 10000);   // đủ thưa để không chạm giới hạn chống dò mã
+}
+
+function connectRoom() {
+  if (!room) return;
+  const { code, name, mode, key } = room;
+  const resume = !!room.id;
   ws = new WebSocket(scWsUrl());
   scKeepAlive(ws);
-  ws.onopen = () => ws.send(JSON.stringify({ type: 'join', code, name }));
-  ws.onclose = () => stopAll('Mất kết nối máy chủ.', 'err');
+  ws.onopen = () => ws.send(JSON.stringify({ type: 'join', code, name, key, resume, id: room.id, presenting }));
+  ws.onclose = lostServer;
   ws.onmessage = async (ev) => {
     const m = JSON.parse(ev.data);
     if (m.type === 'error') {
+      if (resume && m.reason !== 'full') return lostServer();       // TV chưa nối lại: thử tiếp
       stopAll(m.reason === 'full' ? 'Phòng đã đủ người (tối đa 8 máy). Hãy thử lại sau.'
         : m.reason === 'rate_limited' ? 'Nhập sai quá nhiều lần, vui lòng thử lại sau 1 phút.'
         : 'Không tìm thấy TV với mã này. Kiểm tra lại mã.', 'err');
     } else if (m.type === 'joined') {
       if (m.iceServers) ICE_SERVERS = m.iceServers;
-      status('Đã vào phòng với tên “' + (m.name || name || 'Khách') + '”. Đang chờ TV chọn bạn để chiếu…', 'ok');
+      room.id = m.id; room.deadline = 0;
+      if (!m.resumed) status('Đã vào phòng với tên “' + (m.name || name || 'Khách') + '”. Đang chờ TV chọn bạn để chiếu…', 'ok');
+      else if (!presenting) status('Đã vào lại phòng. Đang chờ TV chọn bạn để chiếu…', 'ok');
+      else if (pc && pc.connectionState === 'connected') status('🟢 Đang chiếu lên TV', 'ok');
+      else { status('Đang nối lại với TV…'); await iceRestart(); }
     } else if (m.type === 'activated') {
       // TV vừa chọn mình → bắt đầu gửi hình
       presenting = true; setStopLabel();
@@ -253,10 +290,14 @@ async function start() {
     } else if (m.type === 'kicked') {
       stopAll('Bạn đã được mời ra khỏi phòng chiếu.', 'err');
     } else if (m.type === 'receiver-left') {
-      stopAll('TV đã ngắt kết nối.', 'err');
+      if (m.final) stopAll('TV đã ngắt kết nối.', 'err');
+      else lostServer();                        // TV rớt mạng: chờ TV nối lại
     } else if (m.type === 'signal' && pc) {
       const d = m.data;
-      if (d.sdp) await pc.setRemoteDescription(d.sdp);
+      if (d.needFresh) {                        // TV không còn kết nối cũ: lập kết nối mới
+        clearHeal(); pc.onconnectionstatechange = null; pc.close(); pc = null;
+        await beginPeer(mode);
+      } else if (d.sdp) await pc.setRemoteDescription(d.sdp);
       else if (d.candidate) await pc.addIceCandidate(d.candidate).catch(() => {});
     }
   };
@@ -265,7 +306,7 @@ async function start() {
 async function beginPeer(mode) {
   pc = new RTCPeerConnection({ iceServers: ICE_SERVERS });
   scDiagAttach(pc);
-  pc.onicecandidate = (e) => { if (e.candidate && ws) ws.send(JSON.stringify({ type: 'signal', data: { candidate: e.candidate } })); };
+  pc.onicecandidate = (e) => { if (e.candidate && ws && ws.readyState === 1) ws.send(JSON.stringify({ type: 'signal', data: { candidate: e.candidate } })); };
   pc.onconnectionstatechange = () => {
     if (!pc) return;
     const st = pc.connectionState;
@@ -290,7 +331,7 @@ async function beginPeer(mode) {
 
   const offer = await pc.createOffer();
   await pc.setLocalDescription(offer);
-  ws.send(JSON.stringify({ type: 'signal', data: { sdp: pc.localDescription } }));
+  if (ws && ws.readyState === 1) ws.send(JSON.stringify({ type: 'signal', data: { sdp: pc.localDescription, fresh: true } }));
 }
 
 // Nếu hình đi qua TURN (mạng khác), hạ bitrate để tiết kiệm băng thông TURN; trực tiếp thì để cao.
@@ -325,8 +366,10 @@ $('stop').onclick = () => {
   if (presenting) {   // đang chiếu: dừng chiếu, về danh sách chờ (vẫn trong phòng)
     if (ws && ws.readyState === 1) ws.send(JSON.stringify({ type: 'release' }));
     backToWaiting('Đã dừng chiếu. Đang chờ TV chọn bạn lần nữa…');
-  } else stopAll('Đã thoát phòng chiếu.');
+  } else stopAll('Đã thoát phòng chiếu.', '', 'left');
 };
+// Đóng tab/trình duyệt là chủ động thoát (máy ngủ hoặc rớt mạng không kích hoạt sự kiện này).
+addEventListener('pagehide', () => { if (ws && ws.readyState === 1) ws.send(JSON.stringify({ type: 'leave' })); });
 </script>
 </body>
 </html>

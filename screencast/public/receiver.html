@@ -104,8 +104,23 @@ const LOST_MS = 40000;
 let lostTimer = null;
 function clearLost() { clearTimeout(lostTimer); lostTimer = null; }
 
+// Máy chiếu hoặc TV rớt kết nối máy chủ: giữ hình (held) và giữ mã thêm GRACE_MS thay vì đổi ngay.
+const GRACE_MS = 5 * 60 * 1000;
+let held = false, stopId = null, graceTimer = null;
+function clearGrace() { clearTimeout(graceTimer); graceTimer = null; }
+function startGrace() {
+  clearGrace();
+  graceTimer = setTimeout(() => { graceTimer = null; if (playing()) startGrace(); else renewCode(); }, GRACE_MS);
+}
+let deviceKey = '';
+try {
+  deviceKey = localStorage.getItem('sc_key') || Math.random().toString(36).slice(2) + Date.now().toString(36);
+  localStorage.setItem('sc_key', deviceKey);
+} catch {}
+
 function closePeer() {
   clearLost();
+  held = false;
   if (pc) { pc.ontrack = pc.onicecandidate = pc.onconnectionstatechange = null; pc.close(); pc = null; }
   pending = [];
   video.srcObject = null;
@@ -126,7 +141,7 @@ function newPeer() {
   closePeer();
   pc = new RTCPeerConnection({ iceServers: ICE_SERVERS });
   scDiagAttach(pc);
-  pc.onicecandidate = (e) => { if (e.candidate) ws.send(JSON.stringify({ type: 'signal', data: { candidate: e.candidate } })); };
+  pc.onicecandidate = (e) => { if (e.candidate && ws.readyState === 1) ws.send(JSON.stringify({ type: 'signal', data: { candidate: e.candidate } })); };
   pc.ontrack = (e) => {
     if (video.srcObject !== e.streams[0]) { video.srcObject = e.streams[0]; showVideo(true); startPlayback(); }
     try { e.receiver.jitterBufferTarget = 0; } catch {}      // giảm độ trễ
@@ -155,7 +170,9 @@ function newPeer() {
 async function onSignal(d) {
   if (d.sdp) {
     // Offer mới từ đúng người đang chiếu khi đã có kết nối = máy gửi đang tự nối lại (ICE restart): dùng lại kết nối cũ, giữ hình.
-    const reuse = pc && d.sdp.type === 'offer' && pc.signalingState === 'stable' && pc._owner === activeId;
+    const reuse = pc && !d.fresh && d.sdp.type === 'offer' && pc.signalingState === 'stable' && pc._owner === activeId;
+    // Yêu cầu nối lại nhưng TV không còn kết nối cũ (ví dụ vừa mở lại app): bảo máy gửi lập kết nối mới.
+    if (!reuse && d.restart) { ws.send(JSON.stringify({ type: 'signal', data: { needFresh: true } })); return; }
     if (!reuse) { newPeer(); pc._owner = activeId; }
     await pc.setRemoteDescription(d.sdp);
     for (const c of pending) await pc.addIceCandidate(c).catch(() => {});
@@ -198,8 +215,20 @@ function onRoster(m) {
   const list = m.list || [];
   const prevActive = activeId;
   activeId = m.active || null;
-  if (prevActive && !activeId) closePeer();                 // người đang chiếu dừng → quay lại danh sách
-  if (prevCount > 0 && list.length === 0) { renewCode(); return; }   // phòng trống sau khi có người → tạo mã mới
+  if (activeId && activeId === stopId) {                    // đã bấm dừng lúc máy đó đang rớt mạng
+    stopId = null; ws.send(JSON.stringify({ type: 'stop' })); return;
+  }
+  if (pc) {
+    const mine = m.id === pc._owner;
+    if (activeId) { if (pc._owner !== activeId) closePeer(); else held = false; }
+    else if (mine && m.gone === 'lost') held = true;        // rớt kết nối máy chủ, hình vẫn đang truyền
+    else if (!held || mine) closePeer();                    // người đang chiếu dừng → quay lại danh sách
+  }
+  if (list.length) clearGrace();
+  else if (prevCount > 0) {                                  // phòng trống sau khi có người
+    if (m.gone === 'left') { renewCode(); return; }          // chủ động thoát → tạo mã mới ngay
+    startGrace();                                            // rớt/hết chia sẻ → giữ mã thêm một lúc
+  }
   prevCount = list.length; roster = list; renderList();
   if (activeId && activeId !== prevActive) {
     const w = list.find((x) => x.id === activeId);
@@ -215,12 +244,13 @@ function connect() {
   scKeepAlive(ws);
   ws.onopen = () => {
     retry = 0; roster = []; activeId = null; prevCount = 0; renderList();
-    ws.send(JSON.stringify({ type: 'register', code: localStorage.getItem('sc_code') || undefined }));
+    ws.send(JSON.stringify({ type: 'register', code: localStorage.getItem('sc_code') || undefined, key: deviceKey }));
   };
   ws.onmessage = (ev) => {
     const m = JSON.parse(ev.data);
     if (m.type === 'registered') {
       if (m.iceServers) ICE_SERVERS = m.iceServers;
+      if (pc && m.code !== localStorage.getItem('sc_code')) closePeer();
       localStorage.setItem('sc_code', m.code);
       $('code').textContent = m.code; drawQR(m.code);
       setStatus('Sẵn sàng. Đang chờ máy chiếu…');
@@ -228,7 +258,7 @@ function connect() {
     else if (m.type === 'signal') onSignal(m.data).catch((e) => console.error(e));
   };
   ws.onclose = () => {
-    closePeer();
+    if (pc) held = true;               // hình đi thẳng từ máy gửi, không qua máy chủ: cứ giữ
     setStatus('Mất kết nối máy chủ, đang thử lại…');
     setTimeout(connect, Math.min(1000 * ++retry, 5000));
   };
@@ -237,6 +267,8 @@ function connect() {
 // Tạo mã mới: bỏ mã đã lưu rồi đăng ký lại, server sẽ cấp mã khác (mã cũ hết hiệu lực, mọi người trong phòng bị ngắt).
 function renewCode() {
   try { localStorage.removeItem('sc_code'); } catch {}
+  clearGrace(); stopId = null;
+  if (ws && ws.readyState === 1) ws.send(JSON.stringify({ type: 'leave' }));
   closePeer();
   roster = []; activeId = null; prevCount = 0; renderList();
   $('code').textContent = '------'; $('qr').innerHTML = ''; $('qr').style.display = 'none';
@@ -253,7 +285,11 @@ function showBar() {
   clearTimeout(barTimer); barTimer = setTimeout(hideBar, 10000);
 }
 function hideBar() { clearTimeout(barTimer); $('bar').style.display = 'none'; if (document.activeElement === $('stopbtn')) $('stopbtn').blur(); }
-$('stopbtn').addEventListener('click', () => { hideBar(); if (ws && ws.readyState === 1) ws.send(JSON.stringify({ type: 'stop' })); });
+$('stopbtn').addEventListener('click', () => {
+  hideBar();
+  if (held) { stopId = pc && pc._owner; closePeer(); setStatus(roster.length ? 'Chọn người cần chiếu.' : 'Sẵn sàng. Đang chờ máy chiếu…'); }
+  if (ws && ws.readyState === 1) ws.send(JSON.stringify({ type: 'stop' }));
+});
 
 function interact() {
   if (video.srcObject) { video.muted = false; video.play().catch(() => {}); $('hint').style.display = 'none'; }

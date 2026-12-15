@@ -72,9 +72,11 @@ export class Hub extends DurableObject {
   active(code) { return this.senders(code).find((w) => info(w).active); }
   setActive(ws, value) { ws.serializeAttachment({ ...info(ws), active: value }); }
 
-  pushRoster(code) {
+  // gone: vì sao một máy vừa rời phòng — { gone: 'lost' (rớt kết nối) | 'ended' (hết chia sẻ, giữ mã) | 'left' (chủ động thoát), id }
+  pushRoster(code, gone) {
     const active = this.active(code);
     send(this.receiver(code), {
+      ...gone,
       type: 'roster',
       list: this.senders(code).map((w) => ({ id: info(w).id, name: info(w).name })),
       active: active ? info(active).id : null,
@@ -128,11 +130,17 @@ export class Hub extends DurableObject {
     // Từ đây tới hết phần register/join không có await trước khi ghi trạng thái, nên không bị tin nhắn khác chen ngang.
     const me = info(ws);
 
+    const key = typeof m.key === 'string' ? m.key.slice(0, 64) : '';
+
     if (m.type === 'register' && !me.role) {
       let code = /^\d{6}$/.test(m.code || '') ? m.code : null;
-      if (code && this.receiver(code)) code = null; // đang bị dùng
+      const old = code && this.receiver(code);
+      if (old) {
+        if (key && info(old).key === key) this.discard(old);   // chính TV này nối lại, kết nối cũ đã chết
+        else code = null;                                      // đang bị TV khác dùng
+      }
       if (!code) code = this.newCode();
-      ws.serializeAttachment({ ip: me.ip, role: 'receiver', code });
+      ws.serializeAttachment({ ip: me.ip, role: 'receiver', code, key });
       send(ws, { type: 'registered', code, iceServers: ice });
       this.pushRoster(code);
       return;
@@ -146,20 +154,33 @@ export class Hub extends DurableObject {
         await this.addFail(me.ip);
         return;
       }
+      // resume: máy gửi tự vào lại sau khi rớt kết nối — giữ số thứ tự cũ và quyền đang chiếu nếu chưa ai khác chiếu.
+      const resume = m.resume === true;
+      const ghost = resume && key ? this.senders(code).find((w) => info(w).key === key) : null;
+      const prev = ghost ? info(ghost) : null;
+      if (ghost) this.discard(ghost);
       const others = this.senders(code);
       if (others.length >= MAX_SENDERS) return send(ws, { type: 'error', reason: 'full' });
-      const id = String(seq);
+      let id = String(seq);
+      if (prev) id = prev.id;
+      else if (resume && /^\d+$/.test(m.id || '') && Number(m.id) < seq && !this.sender(code, m.id)) id = String(m.id);
       const name = this.cleanName(m.name, code);
       // Chỉ có một người và chưa ai chiếu: chiếu luôn, không cần TV chọn. Từ người thứ hai trở đi mới phải chờ.
-      const activate = others.length === 0;
-      ws.serializeAttachment({ ip: me.ip, role: 'sender', code, id, name, active: activate });
-      send(ws, { type: 'joined', id, name, iceServers: ice });
-      if (activate) send(ws, { type: 'activated' });
+      const activate = resume ? m.presenting === true && !this.active(code) : others.length === 0;
+      ws.serializeAttachment({ ip: me.ip, role: 'sender', code, id, name, key, active: activate });
+      send(ws, { type: 'joined', id, name, iceServers: ice, resumed: resume });
+      if (activate && !resume) send(ws, { type: 'activated' });
+      if (resume && m.presenting === true && !activate) send(ws, { type: 'deactivated' });
       this.pushRoster(code);
       return;
     }
 
     const { role, code } = me;
+    if (m.type === 'leave' && role) {               // chủ động rời (keep: giữ mã trên TV thêm một lúc)
+      this.leave(ws, m.keep ? 'ended' : 'left');
+      ws.close(1000, 'leave');
+      return;
+    }
     if (role === 'receiver') {
       // TV chọn người được chiếu / dừng người đang chiếu / mời người ra khỏi phòng.
       if (m.type === 'select') {
@@ -176,9 +197,9 @@ export class Hub extends DurableObject {
         const s = this.sender(code, m.id);
         if (!s) return;
         send(s, { type: 'kicked' });
-        s.serializeAttachment({ ip: info(s).ip });
-        this.pushRoster(code);
-        s.close(1000, 'kicked');
+        const goneId = info(s).id;
+        this.discard(s, 'kicked');
+        this.pushRoster(code, { gone: 'left', id: goneId });
       } else if (m.type === 'signal') {
         send(this.active(code), { type: 'signal', data: m.data });
       }
@@ -192,15 +213,20 @@ export class Hub extends DurableObject {
   }
 
   // ---- Rời phòng ----
-  leave(ws) {
-    const { ip, role, code } = info(ws);
+  discard(ws, reason = 'replaced') {                 // bỏ một kết nối mà không báo ai
+    ws.serializeAttachment({ ip: info(ws).ip });
+    try { ws.close(1000, reason); } catch {}
+  }
+
+  leave(ws, why = 'lost') {
+    const { ip, role, code, id } = info(ws);
     if (!role) return;
     ws.serializeAttachment({ ip });                  // không còn thuộc phòng nào
     if (role === 'sender') {
-      this.pushRoster(code);
+      this.pushRoster(code, { gone: why, id });
     } else if (!this.receiver(code)) {
       for (const s of this.senders(code)) {
-        send(s, { type: 'receiver-left' });
+        send(s, { type: 'receiver-left', final: why === 'left' });   // không final: TV rớt mạng, máy gửi tự thử vào lại
         s.serializeAttachment({ ip: info(s).ip });
       }
     }

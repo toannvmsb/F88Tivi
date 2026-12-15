@@ -138,8 +138,10 @@ const MAX_SENDERS = 8;
 let nextSenderId = 1;
 const send = (ws, msg) => { if (ws && ws.readyState === 1) ws.send(JSON.stringify(msg)); };
 
-function pushRoster(room) {
+// gone: vì sao một máy vừa rời phòng — { gone: 'lost' | 'ended' | 'left', id } (xem worker/src/index.js)
+function pushRoster(room, gone) {
   send(room.receiver, {
+    ...gone,
     type: 'roster',
     list: [...room.senders].map(([id, w]) => ({ id, name: w.name })),
     active: room.active,
@@ -179,6 +181,24 @@ function clientIp(req) {
   return (CLOUD && xff ? String(xff).split(',')[0].trim() : req.socket.remoteAddress) || '?';
 }
 
+// Bỏ một kết nối mà không báo ai (kết nối cũ đã chết, hoặc bị mời ra).
+function discard(ws) { ws.role = null; ws.close(); }
+
+function leave(ws, why) {
+  const room = ws.role ? rooms.get(ws.code) : null;
+  const role = ws.role;
+  ws.role = null;
+  if (!room) return;
+  if (role === 'sender' && room.senders.get(ws.id) === ws) {
+    room.senders.delete(ws.id);
+    if (room.active === ws.id) room.active = null;
+    pushRoster(room, { gone: why, id: ws.id });
+  } else if (role === 'receiver' && room.receiver === ws) {
+    for (const s of room.senders.values()) { send(s, { type: 'receiver-left', final: why === 'left' }); s.role = null; }
+    rooms.delete(ws.code);
+  }
+}
+
 function attach(wss) {
   wss.on('connection', (ws, req) => {
     ws.alive = true;
@@ -187,19 +207,24 @@ function attach(wss) {
 
     ws.on('message', async (raw) => {
       let m; try { m = JSON.parse(raw); } catch { return; }
+      if (m.type === 'ping') return send(ws, { type: 'pong' });
       // Lấy danh sách STUN/TURN trước khi đụng tới trạng thái phòng (thường lấy từ bộ nhớ đệm, rất nhanh).
       const ice = (m.type === 'register' || m.type === 'join') && !ws.role ? await getIceServers() : null;
       if (ws.readyState !== 1) return;
 
+      const key = typeof m.key === 'string' ? m.key.slice(0, 64) : '';
+
       if (m.type === 'register' && !ws.role) {
         let code = /^\d{6}$/.test(m.code || '') ? m.code : null;
         const existing = code && rooms.get(code);
-        if (existing && existing.receiver.readyState === 1) code = null; // đang bị dùng
+        // Đang bị TV khác dùng thì cấp mã mới; chính TV này nối lại (cùng key) thì lấy lại phòng.
+        if (existing && existing.receiver.readyState === 1 && !(key && existing.receiver.key === key)) code = null;
         if (!code) code = newCode();
         const old = rooms.get(code);
         const room = { receiver: ws, senders: old ? old.senders : new Map(), active: old ? old.active : null };
         rooms.set(code, room);
-        ws.role = 'receiver'; ws.code = code;
+        if (old && old.receiver !== ws) discard(old.receiver);
+        ws.role = 'receiver'; ws.code = code; ws.key = key;
         send(ws, { type: 'registered', code, iceServers: ice });
         pushRoster(room);
         return;
@@ -209,14 +234,29 @@ function attach(wss) {
         if (tooManyFails(ws.ip)) return send(ws, { type: 'error', reason: 'rate_limited' });
         const room = rooms.get(String(m.code || ''));
         if (!room || room.receiver.readyState !== 1) { addFail(ws.ip); return send(ws, { type: 'error', reason: 'not_found' }); }
+        // resume: máy gửi tự vào lại sau khi rớt kết nối — giữ số thứ tự cũ và quyền đang chiếu nếu chưa ai khác chiếu.
+        const resume = m.resume === true;
+        const ghost = resume && key ? [...room.senders.values()].find((w) => w.key === key) : null;
+        if (ghost) {
+          room.senders.delete(ghost.id);
+          if (room.active === ghost.id) room.active = null;
+          discard(ghost);
+        }
         if (room.senders.size >= MAX_SENDERS) return send(ws, { type: 'error', reason: 'full' });
-        ws.role = 'sender'; ws.code = String(m.code);
-        ws.id = String(nextSenderId++);
+        ws.role = 'sender'; ws.code = String(m.code); ws.key = key;
+        if (ghost) ws.id = ghost.id;
+        else if (resume && /^\d+$/.test(m.id || '') && Number(m.id) < nextSenderId && !room.senders.has(String(m.id))) ws.id = String(m.id);
+        else ws.id = String(nextSenderId++);
         ws.name = cleanName(m.name, room);
         room.senders.set(ws.id, ws);
-        send(ws, { type: 'joined', id: ws.id, name: ws.name, iceServers: ice });
+        send(ws, { type: 'joined', id: ws.id, name: ws.name, iceServers: ice, resumed: resume });
         // Chỉ có một người và chưa ai chiếu: chiếu luôn, không cần TV chọn. Từ người thứ hai trở đi mới phải chờ.
-        if (room.senders.size === 1 && !room.active) {
+        if (resume) {
+          if (m.presenting === true) {
+            if (!room.active) room.active = ws.id;
+            else send(ws, { type: 'deactivated' });
+          }
+        } else if (room.senders.size === 1 && !room.active) {
           room.active = ws.id;
           send(ws, { type: 'activated' });
         }
@@ -226,6 +266,12 @@ function attach(wss) {
 
       const room = ws.role ? rooms.get(ws.code) : null;
       if (!room) return;
+
+      if (m.type === 'leave') {                     // chủ động rời (keep: giữ mã trên TV thêm một lúc)
+        leave(ws, m.keep ? 'ended' : 'left');
+        ws.close();
+        return;
+      }
 
       if (ws.role === 'receiver' && room.receiver === ws) {
         // TV chọn người được chiếu / dừng người đang chiếu / mời người ra khỏi phòng.
@@ -246,8 +292,8 @@ function attach(wss) {
           room.senders.delete(s.id);
           if (room.active === s.id) room.active = null;
           send(s, { type: 'kicked' });
-          pushRoster(room);
-          s.close();
+          discard(s);
+          pushRoster(room, { gone: 'left', id: s.id });
         } else if (m.type === 'signal') {
           send(room.active && room.senders.get(room.active), { type: 'signal', data: m.data });
         }
@@ -260,18 +306,7 @@ function attach(wss) {
       }
     });
 
-    ws.on('close', () => {
-      const room = rooms.get(ws.code);
-      if (!room) return;
-      if (ws.role === 'sender' && room.senders.get(ws.id) === ws) {
-        room.senders.delete(ws.id);
-        if (room.active === ws.id) room.active = null;
-        pushRoster(room);
-      } else if (ws.role === 'receiver' && room.receiver === ws) {
-        for (const s of room.senders.values()) send(s, { type: 'receiver-left' });
-        rooms.delete(ws.code);
-      }
-    });
+    ws.on('close', () => leave(ws, 'lost'));
   });
 
   setInterval(() => {

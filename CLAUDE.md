@@ -70,7 +70,8 @@ JSON qua WebSocket `/ws` (hai bản server: `worker/src/` cho cloud, `server.js`
   - TV → `{type:'select', id}` (chỉ khi chưa ai chiếu) ⇒ máy đó nhận `activated` rồi tạo offer; TV → `{type:'stop'}` ⇒ máy đó nhận `deactivated` (vẫn ở trong phòng); TV → `{type:'kick', id}` ⇒ máy đó nhận `kicked`. Máy gửi → `{type:'release'}` để tự dừng và về danh sách chờ.
   - `signal` chỉ được chuyển giữa TV và người đang `active`.
 - Hai bên trao `{type:'signal', data:{sdp|candidate}}`; máy gửi (người active) tạo offer, TV trả answer.
-- Sự kiện: `receiver-left` (TV thoát, mọi máy gửi bị ngắt).
+- Sự kiện: `receiver-left` `{final}`: `final:true` (TV chủ động đổi mã) thì máy gửi dừng; `false` (TV rớt mạng) thì máy gửi tự vào lại.
+- **Chịu rớt kết nối** (2026-12): TV và máy gửi gửi kèm `key` ngẫu nhiên; máy gửi vào lại bằng `{type:'join', resume:true, id, presenting}` (mỗi 10 giây, tối đa 5 phút), hình P2P vẫn giữ. `{type:'leave', keep?}` = chủ động rời; `roster` kèm `gone` = `lost` (TV giữ hình + giữ mã 5 phút) / `ended` (hết chia sẻ: giữ mã 5 phút) / `left` (đổi mã ngay nếu phòng trống). Tín hiệu: `fresh` (kết nối mới), `restart` (ICE restart), `needFresh` (TV bảo lập lại từ đầu).
 - TV (`receiver.html`) tự tạo mã mới khi phòng trống sau khi từng có người; nút "Tạo mã mới" ngắt cả phòng. Trên TV: phím mũi tên chọn trong danh sách, OK để chiếu; khi đang chiếu bấm OK hiện thanh "Dừng chiếu".
 - Chống dò mã: mỗi IP tối đa 8 lần sai/phút. `maxPayload` 64 KB. Origin kiểm tra qua `ALLOWED_ORIGINS`.
 
